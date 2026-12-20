@@ -1,0 +1,6 @@
+{
+  "name": "Warriors Fitness Club — G-10 Markaz, Islamabad",
+  "description": "24/7 obsidian luxury fitness club in G-10 Markaz, Islamabad with LifeFitness cardio, powerlifting zone, dedicated female timings, AI concierge, and Liquid Glass owner command dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
