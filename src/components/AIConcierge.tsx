@@ -18,7 +18,16 @@ import { buildMemberConfirmationWhatsAppLink } from "../lib/leadsStorage";
 import { useSpeechReader } from "../hooks/useSpeechReader";
 import type { ChatMessage, TrialLead } from "../lib/types";
 
+export interface DemoChatState {
+  open: boolean;
+  typedInput: string;
+  question: string;
+  sent: boolean;
+}
+
 interface AIConciergeProps {
+  demoChatState?: DemoChatState | null;
+  onDemoSpeechEnd?: () => void;
   onCreateLead: (payload: {
     name: string;
     phone: string;
@@ -43,26 +52,96 @@ const DEFAULT_PROMPTS = [
   "Book a free trial pass",
 ];
 
-export const AIConcierge: React.FC<AIConciergeProps> = ({ onCreateLead }) => {
+export const AIConcierge: React.FC<AIConciergeProps> = ({
+  demoChatState = null,
+  onDemoSpeechEnd,
+  onCreateLead,
+}) => {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([INITIAL_MESSAGE]);
   const [suggestions, setSuggestions] = useState<string[]>(DEFAULT_PROMPTS);
   const [draftBooking, setDraftBooking] = useState<ConciergeDraftBooking | null>(null);
   const [input, setInput] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
-  const { supported: ttsSupported, speakingId, toggleSpeak, stop: stopSpeech } = useSpeechReader();
+  const demoSpokenRef = useRef(false);
+  const {
+    supported: ttsSupported,
+    speakingId,
+    speak,
+    toggleSpeak,
+    stop: stopSpeech,
+  } = useSpeechReader();
+
+  const isDemoOpen = Boolean(demoChatState?.open);
+  const effectiveOpen = isDemoOpen || open;
+  const displayedInput = demoChatState?.open
+    ? demoChatState.sent
+      ? ""
+      : demoChatState.typedInput
+    : input;
+
+  const displayedMessages: ChatMessage[] = React.useMemo(() => {
+    if (!demoChatState?.open || !demoChatState.sent) return messages;
+    const replyResult = getConciergeResponse(demoChatState.question, null);
+    return [
+      INITIAL_MESSAGE,
+      {
+        id: "demo-user-q",
+        role: "user",
+        content: demoChatState.question,
+        timestamp: new Date().toISOString(),
+      },
+      {
+        id: "demo-ai-a",
+        role: "assistant",
+        content: replyResult.reply,
+        timestamp: new Date().toISOString(),
+      },
+    ];
+  }, [demoChatState, messages]);
 
   useEffect(() => {
-    if (open) {
+    if (effectiveOpen) {
       endRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [messages, open]);
+  }, [displayedMessages, effectiveOpen]);
 
   useEffect(() => {
-    if (!open) {
+    if (!effectiveOpen) {
       stopSpeech();
     }
-  }, [open, stopSpeech]);
+  }, [effectiveOpen, stopSpeech]);
+
+  // Auto Demo ONLY: automatically read the simulated reply aloud once and wait for onend
+  useEffect(() => {
+    if (demoChatState?.open && demoChatState.sent) {
+      if (!demoSpokenRef.current) {
+        demoSpokenRef.current = true;
+        const replyMsg = displayedMessages.find((m) => m.id === "demo-ai-a");
+        if (replyMsg && ttsSupported) {
+          speak("demo-ai-a", replyMsg.content, () => {
+            onDemoSpeechEnd?.();
+          });
+        } else {
+          onDemoSpeechEnd?.();
+        }
+      }
+    } else if (demoSpokenRef.current) {
+      demoSpokenRef.current = false;
+      if (speakingId === "demo-ai-a") {
+        stopSpeech();
+      }
+    }
+  }, [
+    demoChatState?.open,
+    demoChatState?.sent,
+    displayedMessages,
+    onDemoSpeechEnd,
+    speak,
+    speakingId,
+    stopSpeech,
+    ttsSupported,
+  ]);
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim();
@@ -121,7 +200,7 @@ export const AIConcierge: React.FC<AIConciergeProps> = ({ onCreateLead }) => {
       className="fixed right-4 z-40 flex flex-col items-end"
       style={{ bottom: "calc(5.25rem + env(safe-area-inset-bottom))" }}
     >
-      {open && (
+      {effectiveOpen && (
         <section
           aria-label="Warriors Fitness Club 24/7 AI Concierge"
           className="liquid-glass-strong mb-3 flex w-[360px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-3xl"
@@ -174,7 +253,7 @@ export const AIConcierge: React.FC<AIConciergeProps> = ({ onCreateLead }) => {
 
           {/* Messages */}
           <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3.5">
-            {messages.map((msg) => {
+            {displayedMessages.map((msg) => {
               const isAssistant = msg.role === "assistant";
               const isSpeaking = speakingId === msg.id;
 
@@ -272,7 +351,7 @@ export const AIConcierge: React.FC<AIConciergeProps> = ({ onCreateLead }) => {
             <div className="flex items-center gap-2">
               <input
                 type="text"
-                value={input}
+                value={displayedInput}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={
                   draftBooking?.step === "name"
@@ -286,7 +365,7 @@ export const AIConcierge: React.FC<AIConciergeProps> = ({ onCreateLead }) => {
               />
               <button
                 type="submit"
-                disabled={!input.trim()}
+                disabled={!displayedInput.trim()}
                 aria-label="Send message"
                 className="spring-press inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#DC2626] text-white hover:bg-[#EF4444] disabled:opacity-45 cursor-pointer"
               >
@@ -301,12 +380,12 @@ export const AIConcierge: React.FC<AIConciergeProps> = ({ onCreateLead }) => {
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
-        aria-expanded={open}
-        aria-label={open ? "Close WFC Concierge" : "Open 24/7 WFC AI Concierge"}
+        aria-expanded={effectiveOpen}
+        aria-label={effectiveOpen ? "Close WFC Concierge" : "Open 24/7 WFC AI Concierge"}
         className="spring-press inline-flex min-h-[52px] items-center gap-2.5 rounded-full bg-[#DC2626] px-5 text-sm font-semibold text-white shadow-[0_14px_38px_-10px_rgba(220,38,38,0.65)] hover:bg-[#EF4444] cursor-pointer"
       >
-        {open ? <X className="h-5 w-5" /> : <MessageSquare className="h-5 w-5" />}
-        <span>{open ? "Close" : "Concierge"}</span>
+        {effectiveOpen ? <X className="h-5 w-5" /> : <MessageSquare className="h-5 w-5" />}
+        <span>{effectiveOpen ? "Close" : "Concierge"}</span>
       </button>
     </div>
   );

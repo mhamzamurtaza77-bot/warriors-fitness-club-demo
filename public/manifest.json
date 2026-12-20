@@ -1,14 +1,14 @@
 {
   "id": "/",
-  "name": "Warriors Fitness Club — G-10 Markaz, Islamabad",
-  "short_name": "WFC Club",
+  "name": "Warriors Fitness Club (WFC)",
+  "short_name": "WFC G-10",
   "description": "24/7 obsidian luxury fitness club in G-10 Markaz, Islamabad with LifeFitness cardio, powerlifting zone, female timings, and free trial pass.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#07080C",
-  "theme_color": "#07080C",
+  "theme_color": "#DC2626",
   "categories": ["health", "fitness", "sports"],
   "icons": [
     {

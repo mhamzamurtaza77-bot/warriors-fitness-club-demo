@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Delete,
@@ -22,20 +22,38 @@ import type { LeadStatus, TrialLead } from "../lib/types";
 interface OwnerViewProps {
   leads: TrialLead[];
   ownerUnlocked: boolean;
+  isTourPreview?: boolean;
   onUnlock: () => void;
   onLock: () => void;
   onChangeStatus: (id: string, status: LeadStatus) => void;
   onDeleteLead: (id: string) => void;
 }
 
-function useAnimatedCount(target: number, active: boolean, duration = 750) {
+function useAnimatedCount(target: number, active: boolean, duration = 950) {
   const [value, setValue] = useState(0);
+  const prevTargetRef = useRef(0);
+  const wasActiveRef = useRef(false);
+
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      wasActiveRef.current = false;
+      prevTargetRef.current = 0;
+      setValue(0);
+      return;
+    }
+
+    const startVal = wasActiveRef.current ? prevTargetRef.current : 0;
+    wasActiveRef.current = true;
+    prevTargetRef.current = target;
+    const diff = target - startVal;
+
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      setValue(target);
+      return;
+    }
+
     let rafId = 0;
     const start = performance.now();
-    const startVal = value;
-    const diff = target - startVal;
 
     const tick = (now: number) => {
       const progress = Math.min(1, (now - start) / duration);
@@ -47,11 +65,303 @@ function useAnimatedCount(target: number, active: boolean, duration = 750) {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target, active]);
+  }, [target, active, duration]);
 
   return value;
 }
+
+interface WeeklyPoint {
+  day: string;
+  checkins: number;
+  trials: number;
+}
+
+interface LiveWeeklyChartProps {
+  data: WeeklyPoint[];
+  hoveredPoint: number | null;
+  onHoverPoint: (index: number | null) => void;
+}
+
+const CHART_W = 680;
+const CHART_H = 210;
+const CHART_PAD_X = 36;
+const CHART_PAD_TOP = 24;
+const CHART_PAD_BOTTOM = 34;
+
+function buildSmoothPath(pts: { x: number; y: number }[]) {
+  if (!pts.length) return "";
+  let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  for (let i = 1; i < pts.length; i++) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const cx = ((prev.x + curr.x) / 2).toFixed(2);
+    d += ` C ${cx} ${prev.y.toFixed(2)}, ${cx} ${curr.y.toFixed(2)}, ${curr.x.toFixed(2)} ${curr.y.toFixed(2)}`;
+  }
+  return d;
+}
+
+const LiveWeeklyChart: React.FC<LiveWeeklyChartProps> = React.memo(
+  ({ data, hoveredPoint, onHoverPoint }) => {
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const clipRectRef = useRef<SVGRectElement | null>(null);
+    const checkAreaRef = useRef<SVGPathElement | null>(null);
+    const checkPathRef = useRef<SVGPathElement | null>(null);
+    const trialPathRef = useRef<SVGPathElement | null>(null);
+    const checkDotRefs = useRef<(SVGCircleElement | null)[]>([]);
+    const trialDotRefs = useRef<(SVGCircleElement | null)[]>([]);
+    const pulseCheckRef = useRef<SVGCircleElement | null>(null);
+    const pulseTrialRef = useRef<SVGCircleElement | null>(null);
+    const [revealKey, setRevealKey] = useState(1);
+
+    const baseGeometry = useMemo(() => {
+      const maxCheckins = Math.max(...data.map((d) => d.checkins)) * 1.14;
+      const maxTrials = Math.max(...data.map((d) => d.trials)) * 1.28;
+      const minY = CHART_PAD_TOP - 4;
+      const maxY = CHART_H - CHART_PAD_BOTTOM - 4;
+
+      const xAt = (i: number) =>
+        CHART_PAD_X + (i / Math.max(1, data.length - 1)) * (CHART_W - CHART_PAD_X * 2);
+      const yCheck = (v: number) =>
+        CHART_PAD_TOP + (1 - v / maxCheckins) * (CHART_H - CHART_PAD_TOP - CHART_PAD_BOTTOM);
+      const yTrial = (v: number) =>
+        CHART_PAD_TOP + (1 - v / maxTrials) * (CHART_H - CHART_PAD_TOP - CHART_PAD_BOTTOM);
+
+      const checkPoints = data.map((d, i) => ({ x: xAt(i), y: yCheck(d.checkins), raw: d }));
+      const trialPoints = data.map((d, i) => ({ x: xAt(i), y: yTrial(d.trials), raw: d }));
+      const checkPath = buildSmoothPath(checkPoints);
+      const checkArea = `${checkPath} L ${checkPoints[checkPoints.length - 1].x} ${CHART_H - CHART_PAD_BOTTOM} L ${checkPoints[0].x} ${CHART_H - CHART_PAD_BOTTOM} Z`;
+      const trialPath = buildSmoothPath(trialPoints);
+
+      return { checkPoints, trialPoints, checkPath, checkArea, trialPath, minY, maxY };
+    }, [data]);
+
+    // Replay smooth draw-in whenever chart scrolls into view
+    useEffect(() => {
+      const el = containerRef.current;
+      if (!el || typeof IntersectionObserver === "undefined") return;
+      let wasVisible = false;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry.isIntersecting && !wasVisible) {
+            wasVisible = true;
+            setRevealKey((k) => k + 1);
+          } else if (!entry.isIntersecting) {
+            wasVisible = false;
+          }
+        },
+        { threshold: 0.2 }
+      );
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, []);
+
+    // Ref-driven 60fps draw-in + gentle real-time undulation (zero React re-renders per frame)
+    useEffect(() => {
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      if (reduced) {
+        clipRectRef.current?.setAttribute("width", String(CHART_W));
+        return;
+      }
+
+      let rafId = 0;
+      const start = performance.now();
+      const drawDuration = 1250;
+      const { checkPoints, trialPoints, minY, maxY } = baseGeometry;
+      const lastIdx = checkPoints.length - 1;
+
+      const animate = (now: number) => {
+        const elapsed = now - start;
+        const t = elapsed / 1000;
+
+        // Smooth left-to-right clip reveal
+        const drawProgress = Math.min(1, elapsed / drawDuration);
+        const easedDraw = 1 - Math.pow(1 - drawProgress, 3);
+        clipRectRef.current?.setAttribute("width", (CHART_W * easedDraw).toFixed(2));
+
+        // Gentle breathing wave on points so curves smoothly undulate at 60fps
+        const liveCheckPts = checkPoints.map((pt, i) => {
+          const wave = Math.sin(t * 2.1 + i * 0.95) * 4.2 + Math.cos(t * 1.15 + i * 0.5) * 1.8;
+          const y = Math.max(minY, Math.min(maxY, pt.y + wave));
+          return { x: pt.x, y };
+        });
+        const liveTrialPts = trialPoints.map((pt, i) => {
+          const wave = Math.sin(t * 1.75 + i * 1.05 + 1.4) * 3.8 + Math.cos(t * 1.0 + i * 0.65) * 1.5;
+          const y = Math.max(minY, Math.min(maxY, pt.y + wave));
+          return { x: pt.x, y };
+        });
+
+        const cPath = buildSmoothPath(liveCheckPts);
+        const cArea = `${cPath} L ${liveCheckPts[lastIdx].x} ${CHART_H - CHART_PAD_BOTTOM} L ${liveCheckPts[0].x} ${CHART_H - CHART_PAD_BOTTOM} Z`;
+        const tPath = buildSmoothPath(liveTrialPts);
+
+        checkPathRef.current?.setAttribute("d", cPath);
+        checkAreaRef.current?.setAttribute("d", cArea);
+        trialPathRef.current?.setAttribute("d", tPath);
+
+        for (let i = 0; i <= lastIdx; i++) {
+          checkDotRefs.current[i]?.setAttribute("cy", liveCheckPts[i].y.toFixed(2));
+          trialDotRefs.current[i]?.setAttribute("cy", liveTrialPts[i].y.toFixed(2));
+        }
+
+        pulseCheckRef.current?.setAttribute("cy", liveCheckPts[lastIdx].y.toFixed(2));
+        pulseTrialRef.current?.setAttribute("cy", liveTrialPts[lastIdx].y.toFixed(2));
+
+        rafId = requestAnimationFrame(animate);
+      };
+
+      clipRectRef.current?.setAttribute("width", "0");
+      rafId = requestAnimationFrame(animate);
+      return () => cancelAnimationFrame(rafId);
+    }, [baseGeometry, revealKey]);
+
+    const lastCheck = baseGeometry.checkPoints[baseGeometry.checkPoints.length - 1];
+    const lastTrial = baseGeometry.trialPoints[baseGeometry.trialPoints.length - 1];
+
+    return (
+      <div ref={containerRef} className="relative overflow-x-auto no-scrollbar">
+        {/* Soft flowing sheen across chart */}
+        <div
+          aria-hidden="true"
+          className="wfc-chart-sweep pointer-events-none absolute inset-y-4 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/[0.06] to-transparent"
+        />
+        <svg
+          viewBox={`0 0 ${CHART_W} ${CHART_H}`}
+          className="h-[210px] w-full min-w-[440px]"
+          role="img"
+          aria-label="7-day biometric check-ins and free trial growth chart"
+        >
+          <defs>
+            <linearGradient id="wfcGlassCrimson" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#EF4444" stopOpacity="0.46" />
+              <stop offset="65%" stopColor="#DC2626" stopOpacity="0.12" />
+              <stop offset="100%" stopColor="#EF4444" stopOpacity="0" />
+            </linearGradient>
+            <linearGradient id="wfcCrimsonStroke" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="#DC2626" />
+              <stop offset="55%" stopColor="#EF4444" />
+              <stop offset="100%" stopColor="#FCA5A5" />
+            </linearGradient>
+            <filter id="wfcCrimsonGlow" x="-10%" y="-20%" width="120%" height="150%">
+              <feGaussianBlur stdDeviation="2.5" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <clipPath id="wfcChartRevealClip">
+              <rect ref={clipRectRef} x="0" y="0" width={CHART_W} height={CHART_H} />
+            </clipPath>
+          </defs>
+
+          {[0.25, 0.5, 0.75].map((ratio) => {
+            const y = CHART_PAD_TOP + ratio * (CHART_H - CHART_PAD_TOP - CHART_PAD_BOTTOM);
+            return (
+              <line
+                key={ratio}
+                x1={CHART_PAD_X}
+                y1={y}
+                x2={CHART_W - CHART_PAD_X}
+                y2={y}
+                stroke="rgba(255,255,255,0.1)"
+                strokeDasharray="4 4"
+              />
+            );
+          })}
+
+          <g clipPath="url(#wfcChartRevealClip)">
+            <path ref={checkAreaRef} d={baseGeometry.checkArea} fill="url(#wfcGlassCrimson)" />
+            <path
+              ref={checkPathRef}
+              d={baseGeometry.checkPath}
+              fill="none"
+              stroke="url(#wfcCrimsonStroke)"
+              strokeWidth="2.8"
+              strokeLinecap="round"
+              filter="url(#wfcCrimsonGlow)"
+            />
+            <path
+              ref={trialPathRef}
+              d={baseGeometry.trialPath}
+              fill="none"
+              stroke="#FCD34D"
+              strokeWidth="2.2"
+              strokeDasharray="6 4"
+              strokeLinecap="round"
+              className="wfc-trial-dash-flow"
+            />
+          </g>
+
+          {/* Pulsing live indicators on latest day */}
+          <circle
+            ref={pulseCheckRef}
+            cx={lastCheck.x}
+            cy={lastCheck.y}
+            r={7}
+            fill="#EF4444"
+            className="wfc-pulse-ring pointer-events-none"
+          />
+          <circle
+            ref={pulseTrialRef}
+            cx={lastTrial.x}
+            cy={lastTrial.y}
+            r={6}
+            fill="#FCD34D"
+            className="wfc-pulse-ring pointer-events-none"
+            style={{ animationDelay: "0.7s" }}
+          />
+
+          {baseGeometry.checkPoints.map((pt, i) => {
+            const trialPt = baseGeometry.trialPoints[i];
+            const active = hoveredPoint === i;
+            return (
+              <g
+                key={pt.raw.day}
+                onMouseEnter={() => onHoverPoint(i)}
+                onMouseLeave={() => onHoverPoint(null)}
+                className="cursor-pointer"
+              >
+                <rect x={pt.x - 28} y={0} width={56} height={CHART_H} fill="transparent" />
+                <circle
+                  ref={(el) => {
+                    checkDotRefs.current[i] = el;
+                  }}
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={active ? 6 : 3.8}
+                  fill="#EF4444"
+                  stroke="#090609"
+                  strokeWidth="2"
+                />
+                <circle
+                  ref={(el) => {
+                    trialDotRefs.current[i] = el;
+                  }}
+                  cx={trialPt.x}
+                  cy={trialPt.y}
+                  r={active ? 5.2 : 3.2}
+                  fill="#FCD34D"
+                  stroke="#090609"
+                  strokeWidth="2"
+                />
+                <text
+                  x={pt.x}
+                  y={CHART_H - 10}
+                  textAnchor="middle"
+                  className="fill-[#CBD5E1] text-[11px]"
+                  style={{ fontFamily: "JetBrains Mono, monospace" }}
+                >
+                  {pt.raw.day}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    );
+  }
+);
+LiveWeeklyChart.displayName = "LiveWeeklyChart";
 
 const STATUS_STYLES: Record<LeadStatus, string> = {
   New: "text-[#FECACA] border-[#EF4444]/45 bg-[#DC2626]/22",
@@ -62,11 +372,13 @@ const STATUS_STYLES: Record<LeadStatus, string> = {
 export const OwnerView: React.FC<OwnerViewProps> = ({
   leads,
   ownerUnlocked,
+  isTourPreview = false,
   onUnlock,
   onLock,
   onChangeStatus,
   onDeleteLead,
 }) => {
+  const showDashboard = ownerUnlocked || isTourPreview;
   const [pin, setPin] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -95,9 +407,9 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
   };
 
   const joinedCount = leads.filter((l) => l.status === "Joined").length;
-  const activeMembers = useAnimatedCount(342 + joinedCount, ownerUnlocked);
-  const trackedTrials = useAnimatedCount(leads.length, ownerUnlocked);
-  const biometricCheckIns = useAnimatedCount(1326 + joinedCount * 3, ownerUnlocked);
+  const activeMembers = useAnimatedCount(342 + joinedCount, showDashboard);
+  const trackedTrials = useAnimatedCount(leads.length, showDashboard);
+  const biometricCheckIns = useAnimatedCount(1326 + joinedCount * 3, showDashboard);
 
   const filteredLeads = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -120,43 +432,6 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
         : row
     );
   }, [leads.length]);
-
-  const chartGeometry = useMemo(() => {
-    const w = 680;
-    const h = 210;
-    const padX = 36;
-    const padTop = 24;
-    const padBottom = 34;
-    const maxCheckins = Math.max(...weeklyChartData.map((d) => d.checkins)) * 1.12;
-    const maxTrials = Math.max(...weeklyChartData.map((d) => d.trials)) * 1.25;
-
-    const xAt = (i: number) =>
-      padX + (i / Math.max(1, weeklyChartData.length - 1)) * (w - padX * 2);
-    const yCheck = (v: number) =>
-      padTop + (1 - v / maxCheckins) * (h - padTop - padBottom);
-    const yTrial = (v: number) =>
-      padTop + (1 - v / maxTrials) * (h - padTop - padBottom);
-
-    const buildSmoothPath = (pts: { x: number; y: number }[]) => {
-      if (!pts.length) return "";
-      let d = `M ${pts[0].x} ${pts[0].y}`;
-      for (let i = 1; i < pts.length; i++) {
-        const prev = pts[i - 1];
-        const curr = pts[i];
-        const cx = (prev.x + curr.x) / 2;
-        d += ` C ${cx} ${prev.y}, ${cx} ${curr.y}, ${curr.x} ${curr.y}`;
-      }
-      return d;
-    };
-
-    const checkPoints = weeklyChartData.map((d, i) => ({ x: xAt(i), y: yCheck(d.checkins), raw: d }));
-    const trialPoints = weeklyChartData.map((d, i) => ({ x: xAt(i), y: yTrial(d.trials), raw: d }));
-    const checkPath = buildSmoothPath(checkPoints);
-    const checkArea = `${checkPath} L ${checkPoints[checkPoints.length - 1].x} ${h - padBottom} L ${checkPoints[0].x} ${h - padBottom} Z`;
-    const trialPath = buildSmoothPath(trialPoints);
-
-    return { w, h, padBottom, checkPoints, trialPoints, checkPath, checkArea, trialPath };
-  }, [weeklyChartData]);
 
   const handleExportCsv = () => {
     const headers = ["Name", "Phone", "Email", "Goal", "Preferred Time", "Source", "Status", "Created At"];
@@ -182,7 +457,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  if (!ownerUnlocked) {
+  if (!showDashboard) {
     return (
       <div className="animate-view-in mx-auto flex min-h-[calc(100dvh-7rem)] max-w-[440px] flex-col items-center justify-center px-4 pt-20 pb-28">
         <div className="liquid-glass w-full rounded-[2rem] p-6 sm:p-8 text-center">
@@ -274,7 +549,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
   }
 
   return (
-    <div className="animate-view-in mx-auto max-w-[1280px] space-y-5 px-4 pt-20 pb-28 sm:px-6">
+    <div className="animate-view-in mx-auto max-w-[1280px] space-y-5 px-4 pt-20 pb-36 sm:px-6 sm:pb-32">
       {/* Header */}
       <div className="liquid-glass flex flex-wrap items-center justify-between gap-4 rounded-[2rem] p-5 sm:p-6">
         <div className="flex items-center gap-3.5">
@@ -356,101 +631,52 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
         </div>
       </div>
 
-      {/* 7-day SVG Chart */}
+      {/* 7-day Live Animated SVG Chart */}
       <div className="liquid-glass rounded-[1.75rem] p-5 sm:p-6">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="font-display text-2xl font-bold uppercase text-[#F8FAFC]">
-              7-Day Check-Ins & Trials
-            </h2>
+            <div className="flex items-center gap-2.5">
+              <h2 className="font-display text-2xl font-bold uppercase text-[#F8FAFC]">
+                7-Day Check-Ins & Trials
+              </h2>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EF4444]/40 bg-[#DC2626]/18 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#FECACA]">
+                <span className="wfc-live-dot h-1.5 w-1.5 rounded-full bg-[#EF4444]" />
+                Live
+              </span>
+            </div>
             <p className="text-xs text-[#CBD5E1]/80">
               Open 24 Hours · Sunday through Saturday
             </p>
           </div>
           <div className="flex items-center gap-4 text-xs text-[#E2E8F0]">
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-0.5 w-4 bg-[#EF4444]" />
+              <span className="h-0.5 w-4 rounded-full bg-[#EF4444]" />
               Check-Ins
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-0.5 w-4 bg-[#FCD34D]" />
+              <span className="h-0.5 w-4 rounded-full bg-[#FCD34D]" />
               Free Trials
             </span>
           </div>
         </div>
 
-        <div className="overflow-x-auto no-scrollbar">
-          <svg
-            viewBox={`0 0 ${chartGeometry.w} ${chartGeometry.h}`}
-            className="h-[210px] w-full min-w-[440px]"
-            role="img"
-            aria-label="7-day biometric check-ins and free trial growth chart"
-          >
-            <defs>
-              <linearGradient id="wfcGlassCrimson" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#EF4444" stopOpacity="0.4" />
-                <stop offset="100%" stopColor="#EF4444" stopOpacity="0" />
-              </linearGradient>
-            </defs>
+        <LiveWeeklyChart
+          data={weeklyChartData}
+          hoveredPoint={hoveredPoint}
+          onHoverPoint={setHoveredPoint}
+        />
 
-            {[0.25, 0.5, 0.75].map((ratio) => {
-              const y = 24 + ratio * (chartGeometry.h - 24 - chartGeometry.padBottom);
-              return (
-                <line
-                  key={ratio}
-                  x1={36}
-                  y1={y}
-                  x2={chartGeometry.w - 36}
-                  y2={y}
-                  stroke="rgba(255,255,255,0.1)"
-                  strokeDasharray="4 4"
-                />
-              );
-            })}
-
-            <path d={chartGeometry.checkArea} fill="url(#wfcGlassCrimson)" />
-            <path d={chartGeometry.checkPath} fill="none" stroke="#EF4444" strokeWidth="2.5" strokeLinecap="round" />
-            <path d={chartGeometry.trialPath} fill="none" stroke="#FCD34D" strokeWidth="2" strokeDasharray="5 4" strokeLinecap="round" />
-
-            {chartGeometry.checkPoints.map((pt, i) => {
-              const trialPt = chartGeometry.trialPoints[i];
-              const active = hoveredPoint === i;
-              return (
-                <g
-                  key={pt.raw.day}
-                  onMouseEnter={() => setHoveredPoint(i)}
-                  onMouseLeave={() => setHoveredPoint(null)}
-                  className="cursor-pointer"
-                >
-                  <rect x={pt.x - 28} y={0} width={56} height={chartGeometry.h} fill="transparent" />
-                  <circle cx={pt.x} cy={pt.y} r={active ? 5.5 : 3.5} fill="#EF4444" stroke="#090609" strokeWidth="2" />
-                  <circle cx={trialPt.x} cy={trialPt.y} r={active ? 5 : 3} fill="#FCD34D" stroke="#090609" strokeWidth="2" />
-                  <text
-                    x={pt.x}
-                    y={chartGeometry.h - 10}
-                    textAnchor="middle"
-                    className="fill-[#CBD5E1] text-[11px]"
-                    style={{ fontFamily: "JetBrains Mono, monospace" }}
-                  >
-                    {pt.raw.day}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
-
-          {hoveredPoint !== null && (
-            <div className="mt-1 flex items-center justify-end gap-4 font-mono-data text-xs text-[#F8FAFC]">
-              <span>{weeklyChartData[hoveredPoint].day}:</span>
-              <span className="text-[#FCA5A5]">{weeklyChartData[hoveredPoint].checkins} check-ins</span>
-              <span className="text-[#FDE68A]">{weeklyChartData[hoveredPoint].trials} trials</span>
-            </div>
-          )}
-        </div>
+        {hoveredPoint !== null && (
+          <div className="mt-1 flex items-center justify-end gap-4 font-mono-data text-xs text-[#F8FAFC]">
+            <span>{weeklyChartData[hoveredPoint].day}:</span>
+            <span className="text-[#FCA5A5]">{weeklyChartData[hoveredPoint].checkins} check-ins</span>
+            <span className="text-[#FDE68A]">{weeklyChartData[hoveredPoint].trials} trials</span>
+          </div>
+        )}
       </div>
 
       {/* Leads Table */}
-      <div className="liquid-glass rounded-[1.75rem] p-5 sm:p-6">
+      <div className="liquid-glass mb-6 rounded-[1.75rem] p-5 pb-6 sm:p-6">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
             <h2 className="font-display text-2xl font-bold uppercase text-[#F8FAFC]">
@@ -491,7 +717,7 @@ export const OwnerView: React.FC<OwnerViewProps> = ({
           </div>
         </div>
 
-        <div className="mt-4 overflow-x-auto rounded-2xl border border-white/12 bg-black/25">
+        <div className="mt-4 overflow-x-auto rounded-2xl border border-white/12 bg-black/25 pb-2">
           <table className="w-full min-w-[680px] border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-white/12 text-[#CBD5E1]">

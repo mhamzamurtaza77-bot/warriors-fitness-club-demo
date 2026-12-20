@@ -35,6 +35,14 @@ export function useSpeechReader() {
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [supported, setSupported] = useState(false);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const keepAliveRef = useRef<number | null>(null);
+
+  const clearKeepAlive = useCallback(() => {
+    if (keepAliveRef.current !== null) {
+      window.clearInterval(keepAliveRef.current);
+      keepAliveRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
@@ -50,17 +58,88 @@ export function useSpeechReader() {
     window.speechSynthesis.onvoiceschanged = loadVoices;
 
     return () => {
+      clearKeepAlive();
       window.speechSynthesis.cancel();
       window.speechSynthesis.onvoiceschanged = null;
     };
-  }, []);
+  }, [clearKeepAlive]);
 
   const stop = useCallback(() => {
+    clearKeepAlive();
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
     setSpeakingId(null);
-  }, []);
+  }, [clearKeepAlive]);
+
+  const speak = useCallback(
+    (id: string, text: string, onEnd?: () => void) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        onEnd?.();
+        return;
+      }
+
+      clearKeepAlive();
+      window.speechSynthesis.cancel();
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+
+      const cleaned = text
+        .replace(/[*_`#]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (!cleaned) {
+        onEnd?.();
+        return;
+      }
+
+      const utterance = new SpeechSynthesisUtterance(cleaned);
+      const liveVoices = window.speechSynthesis.getVoices();
+      if (liveVoices.length) {
+        voicesRef.current = liveVoices;
+      }
+      const voices = liveVoices.length ? liveVoices : voicesRef.current;
+      const chosen = selectNaturalFemaleVoice(voices);
+      if (chosen) {
+        utterance.voice = chosen;
+      }
+      utterance.lang = chosen?.lang || "en-US";
+      utterance.volume = 1;
+      utterance.rate = 0.95;
+      utterance.pitch = 1.06;
+
+      let ended = false;
+      const handleFinish = () => {
+        if (ended) return;
+        ended = true;
+        clearKeepAlive();
+        setSpeakingId((curr) => (curr === id ? null : curr));
+        onEnd?.();
+      };
+
+      utterance.onstart = () => {
+        setSpeakingId(id);
+        clearKeepAlive();
+        // Prevent Chrome's mid-sentence speechSynthesis cutoff bug
+        keepAliveRef.current = window.setInterval(() => {
+          if (window.speechSynthesis.speaking) {
+            window.speechSynthesis.pause();
+            window.speechSynthesis.resume();
+          } else {
+            clearKeepAlive();
+          }
+        }, 5000);
+      };
+      utterance.onend = handleFinish;
+      utterance.onerror = handleFinish;
+
+      setSpeakingId(id);
+      window.speechSynthesis.speak(utterance);
+    },
+    [clearKeepAlive]
+  );
 
   const toggleSpeak = useCallback(
     (id: string, text: string) => {
@@ -71,40 +150,15 @@ export function useSpeechReader() {
         return;
       }
 
-      window.speechSynthesis.cancel();
-
-      const cleaned = text
-        .replace(/[*_`#]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-
-      if (!cleaned) return;
-
-      const utterance = new SpeechSynthesisUtterance(cleaned);
-      const voices = voicesRef.current.length
-        ? voicesRef.current
-        : window.speechSynthesis.getVoices();
-      const chosen = selectNaturalFemaleVoice(voices);
-      if (chosen) {
-        utterance.voice = chosen;
-      }
-      utterance.lang = chosen?.lang || "en-GB";
-      utterance.rate = 0.95;
-      utterance.pitch = 1.06;
-
-      utterance.onstart = () => setSpeakingId(id);
-      utterance.onend = () => setSpeakingId((curr) => (curr === id ? null : curr));
-      utterance.onerror = () => setSpeakingId((curr) => (curr === id ? null : curr));
-
-      setSpeakingId(id);
-      window.speechSynthesis.speak(utterance);
+      speak(id, text);
     },
-    [speakingId, stop]
+    [speakingId, speak, stop]
   );
 
   return {
     supported,
     speakingId,
+    speak,
     toggleSpeak,
     stop,
   };
