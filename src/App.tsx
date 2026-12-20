@@ -12,6 +12,7 @@ import { CookieConsent } from "./components/CookieConsentBanner";
 import { LegalModal, type LegalDocType } from "./components/LegalModal";
 import { IOSInstallModal } from "./components/IOSInstallModal";
 import { useOnlineStatus } from "./hooks/useOnlineStatus";
+import { stopFemaleSpeech } from "./hooks/useSpeechReader";
 import {
   loadConsent,
   loadLeads,
@@ -85,9 +86,7 @@ export default function App() {
       cancelAnimationFrame(tourRafRef.current);
       tourRafRef.current = null;
     }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
+    stopFemaleSpeech();
     lastDemoTrialKeyRef.current = "";
     lastDemoChatKeyRef.current = "";
     tourSpeechEndedAtRef.current = null;
