@@ -22,6 +22,7 @@ const PREFERRED_FEMALE_VOICES = [
 
 let activeKeepAliveTimer: number | null = null;
 let pendingVoicesHandler: (() => void) | null = null;
+let activeSpeechToken = 0;
 
 function clearActiveKeepAlive() {
   if (activeKeepAliveTimer !== null) {
@@ -35,6 +36,22 @@ function clearPendingVoicesHandler() {
     window.speechSynthesis.removeEventListener("voiceschanged", pendingVoicesHandler);
     pendingVoicesHandler = null;
   }
+}
+
+function splitIntoSentences(text: string): string[] {
+  const normalized = text
+    .replace(/[*_`#]/g, "")
+    .replace(/\s*\n+\s*/g, ". ")
+    .replace(/([.!?])([A-Z])/g, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!normalized) return [];
+
+  return normalized
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => /[a-z0-9]/i.test(sentence));
 }
 
 function selectNaturalFemaleVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
@@ -59,6 +76,7 @@ function selectNaturalFemaleVoice(voices: SpeechSynthesisVoice[]): SpeechSynthes
 }
 
 export function stopFemaleSpeech(): void {
+  activeSpeechToken += 1;
   if (typeof window === "undefined") return;
   clearActiveKeepAlive();
   clearPendingVoicesHandler();
@@ -70,9 +88,10 @@ export function stopFemaleSpeech(): void {
 
 /**
  * Single shared Female AI Voice helper used by both manual "Listen" buttons
- * and the "Auto Demo" guided tour. Stores the utterance globally on
- * `window.__wfcUtterance` to prevent Chrome garbage-collecting it mid-sentence,
- * and runs a 4-second pause/resume keep-alive interval cleared on end/error.
+ * and the "Auto Demo" guided tour. Splits long replies into short individual
+ * sentences and chains them sequentially via `utter.onend` to prevent mobile
+ * Android Chrome / iOS Safari mid-paragraph speech cutoffs, while keeping
+ * `window.__wfcUtterance` referenced and running a 4-second keep-alive.
  */
 export function speakFemale(
   text: string,
@@ -84,17 +103,15 @@ export function speakFemale(
     return;
   }
 
-  const cleaned = text
-    .replace(/[*_`#]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  if (!cleaned) {
+  const sentences = splitIntoSentences(text);
+  if (!sentences.length) {
     onEndCallback?.();
     return;
   }
 
   stopFemaleSpeech();
+  const token = activeSpeechToken;
+
   if (window.speechSynthesis.paused) {
     window.speechSynthesis.resume();
   }
@@ -102,50 +119,85 @@ export function speakFemale(
   let finished = false;
   let started = false;
 
+  const finishAll = () => {
+    if (finished) return;
+    finished = true;
+    clearActiveKeepAlive();
+    window.__wfcUtterance = null;
+    if (token === activeSpeechToken) {
+      onEndCallback?.();
+    }
+  };
+
   const runSpeak = (voices: SpeechSynthesisVoice[]) => {
-    if (started || finished) return;
+    if (started || finished || token !== activeSpeechToken) return;
     started = true;
     clearPendingVoicesHandler();
 
-    const utter = new SpeechSynthesisUtterance(cleaned);
     const chosen = selectNaturalFemaleVoice(voices);
-    if (chosen) {
-      utter.voice = chosen;
-    }
-    utter.lang = chosen?.lang || "en-US";
-    utter.volume = 1;
-    utter.rate = 0.96;
-    utter.pitch = 1.05;
+    let currentIndex = 0;
 
-    // Keep global strong reference so Chrome never GC's the utterance mid-sentence
-    window.__wfcUtterance = utter;
-
-    const handleDone = () => {
-      if (finished) return;
-      finished = true;
-      clearActiveKeepAlive();
-      if (window.__wfcUtterance === utter) {
-        window.__wfcUtterance = null;
+    const speakNextSentence = () => {
+      if (finished || token !== activeSpeechToken) return;
+      if (currentIndex >= sentences.length) {
+        finishAll();
+        return;
       }
-      onEndCallback?.();
-    };
 
-    utter.onstart = () => {
-      onStartCallback?.();
-      clearActiveKeepAlive();
-      activeKeepAliveTimer = window.setInterval(() => {
-        if (window.speechSynthesis.speaking) {
-          window.speechSynthesis.pause();
-          window.speechSynthesis.resume();
-        } else {
-          clearActiveKeepAlive();
+      const utter = new SpeechSynthesisUtterance(sentences[currentIndex]);
+      if (chosen) {
+        utter.voice = chosen;
+      }
+      utter.lang = chosen?.lang || "en-US";
+      utter.volume = 1;
+      utter.rate = 0.96;
+      utter.pitch = 1.05;
+
+      // Keep global strong reference so Chrome never GC's the utterance mid-sentence
+      window.__wfcUtterance = utter;
+
+      let sentenceHandled = false;
+      const onSentenceDone = () => {
+        if (sentenceHandled) return;
+        sentenceHandled = true;
+        clearActiveKeepAlive();
+
+        if (token !== activeSpeechToken) {
+          if (window.__wfcUtterance === utter) {
+            window.__wfcUtterance = null;
+          }
+          return;
         }
-      }, 4000);
-    };
-    utter.onend = handleDone;
-    utter.onerror = handleDone;
 
-    window.speechSynthesis.speak(utter);
+        currentIndex += 1;
+        if (currentIndex < sentences.length) {
+          speakNextSentence();
+        } else {
+          finishAll();
+        }
+      };
+
+      utter.onstart = () => {
+        if (token !== activeSpeechToken) return;
+        onStartCallback?.();
+        clearActiveKeepAlive();
+        activeKeepAliveTimer = window.setInterval(() => {
+          if (token === activeSpeechToken && window.speechSynthesis.speaking) {
+            window.speechSynthesis.pause();
+            window.speechSynthesis.resume();
+          } else {
+            clearActiveKeepAlive();
+          }
+        }, 4000);
+      };
+
+      utter.onend = onSentenceDone;
+      utter.onerror = onSentenceDone;
+
+      window.speechSynthesis.speak(utter);
+    };
+
+    speakNextSentence();
   };
 
   const immediateVoices = window.speechSynthesis.getVoices();
@@ -166,7 +218,7 @@ export function speakFemale(
 
   // Fallback quickly if the browser never fires voiceschanged (speaks default English voice)
   window.setTimeout(() => {
-    if (!started && !finished) {
+    if (!started && !finished && token === activeSpeechToken) {
       runSpeak(window.speechSynthesis.getVoices());
     }
   }, 250);
